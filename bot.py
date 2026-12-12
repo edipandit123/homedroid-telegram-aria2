@@ -1,10 +1,14 @@
 
-import os
-import asyncio
-import base64
-import aiohttp
 
-from aiohttp import web
+import os
+import json
+import base64
+import asyncio
+import urllib.request
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -21,25 +25,32 @@ ARIA2_RPC_URL = os.getenv(
     "ARIA2_RPC_URL", "http://127.0.0.1:6800/jsonrpc"
 )
 
-async def aria2(method, params=None):
-    params = params or []
+
+def rpc_sync(method, params=None):
     payload = {
         "jsonrpc": "2.0",
         "id": "telegram",
         "method": method,
-        "params": [f"token:{ARIA2_SECRET}"] + params,
+        "params": [f"token:{ARIA2_SECRET}"] + (params or []),
     }
 
-    timeout = aiohttp.ClientTimeout(total=30)
+    request = urllib.request.Request(
+        ARIA2_RPC_URL,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(ARIA2_RPC_URL, json=payload) as response:
-            data = await response.json()
+    with urllib.request.urlopen(request, timeout=30) as response:
+        result = json.loads(response.read())
 
-            if "error" in data:
-                raise Exception(data["error"].get("message", "Aria2 error"))
+    if "error" in result:
+        raise RuntimeError(result["error"].get("message", "Aria2 error"))
 
-            return data.get("result")
+    return result.get("result")
+
+
+async def aria2(method, params=None):
+    return await asyncio.to_thread(rpc_sync, method, params)
 
 
 def authorized(update):
@@ -54,13 +65,23 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "Welcome! Send an authorized HTTP/HTTPS URL or magnet link.\n\n"
-        "Commands:\n"
+        "Aria2 Bot is ready!\n\n"
+        "Send an authorized HTTP/HTTPS link, Magnet link "
+        "or .torrent URL.\n\n"
         "/status - Active downloads\n"
-        "/pause GID - Pause download\n"
-        "/resume GID - Resume download\n"
-        "/cancel GID - Remove download"
+        "/pause GID - Pause\n"
+        "/resume GID - Resume\n"
+        "/cancel GID - Remove"
     )
+
+
+def download_torrent_file(url):
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "HomeDroid-Aria2-Bot/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
 
 
 async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -70,15 +91,30 @@ async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     link = update.message.text.strip()
 
     try:
-        if link.startswith(("http://", "https://", "magnet:?")):
+        if link.startswith("magnet:?"):
             gid = await aria2("aria2.addUri", [[link]])
-            await update.message.reply_text(
-                f"Download added successfully!\nGID: {gid}"
-            )
+
+        elif link.startswith(("http://", "https://")):
+            path = urllib.parse.urlparse(link).path.lower()
+
+            if path.endswith(".torrent"):
+                torrent_data = await asyncio.to_thread(
+                    download_torrent_file, link
+                )
+                encoded = base64.b64encode(torrent_data).decode("ascii")
+                gid = await aria2("aria2.addTorrent", [encoded, [], {}])
+            else:
+                gid = await aria2("aria2.addUri", [[link]])
+
         else:
             await update.message.reply_text(
-                "Please send a valid HTTP, HTTPS or Magnet link."
+                "Send a valid HTTP/HTTPS URL or Magnet link."
             )
+            return
+
+        await update.message.reply_text(
+            f"Download added!\nGID: {gid}"
+        )
 
     except Exception as error:
         await update.message.reply_text(f"Error: {error}")
@@ -99,7 +135,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total = int(item.get("totalLength", 0))
             done = int(item.get("completedLength", 0))
             speed = int(item.get("downloadSpeed", 0))
-            percent = (done / total * 100) if total else 0
+            percent = done * 100 / total if total else 0
 
             await update.message.reply_text(
                 f"GID: {item['gid']}\n"
@@ -117,12 +153,11 @@ async def download_action(update, context, method):
         return
 
     if not context.args:
-        await update.message.reply_text("Please provide a download GID.")
+        await update.message.reply_text("Provide a download GID.")
         return
 
     try:
-        gid = context.args[0]
-        result = await aria2(method, [gid])
+        result = await aria2(method, [context.args[0]])
         await update.message.reply_text(f"Result: {result}")
 
     except Exception as error:
@@ -141,46 +176,53 @@ async def cancel(update, context):
     await download_action(update, context, "aria2.forceRemove")
 
 
-async def health(request):
-    return web.Response(text="Telegram Aria2 Bot is running")
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/health"):
+            body = b"Telegram Aria2 Bot is running"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def log_message(self, *args):
+        pass
 
 
 async def main():
-    bot = Application.builder().token(BOT_TOKEN).build()
+    port = int(os.getenv("PORT", "3000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    Thread(target=server.serve_forever, daemon=True).start()
 
-    bot.add_handler(CommandHandler("start", start))
-    bot.add_handler(CommandHandler("status", status))
-    bot.add_handler(CommandHandler("pause", pause))
-    bot.add_handler(CommandHandler("resume", resume))
-    bot.add_handler(CommandHandler("cancel", cancel))
-    bot.add_handler(
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("pause", pause))
+    app.add_handler(CommandHandler("resume", resume))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, receive_link)
     )
 
-    await bot.initialize()
-    await bot.start()
-    await bot.updater.start_polling()
+    print(f"Health server listening on port {port}")
 
-    server = web.Application()
-    server.router.add_get("/", health)
-    server.router.add_get("/health", health)
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
 
-    runner = web.AppRunner(server)
-    await runner.setup()
-
-    port = int(os.getenv("PORT", "3000"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-    print(f"Bot running. Health port: {port}")
+    print("Telegram bot started")
 
     try:
         await asyncio.Event().wait()
     finally:
-        await bot.updater.stop()
-        await bot.stop()
-        await bot.shutdown()
-        await runner.cleanup()
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+        server.shutdown()
 
 
 if __name__ == "__main__":
